@@ -2,3 +2,9 @@ model/__pycache__
 out
 website/
 docs-minimind/
+*.pth
+out/
+MiniMind2_model/
+__pycache__/
+*.log
+/internlm2-1_8b-reward

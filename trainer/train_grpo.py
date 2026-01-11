@@ -6,25 +6,23 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import argparse
 import re
-import gc
 import warnings
 import torch
 import torch.distributed as dist
-from transformers import AutoTokenizer
 from contextlib import nullcontext
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.optim.lr_scheduler import CosineAnnealingLR
-from transformers import AutoModel
-from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
+from transformers import AutoTokenizer, AutoModel
+from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model
 
 warnings.filterwarnings('ignore')
 
 
-def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
+def calculate_rewards(prompts, responses, reward_model, reward_tokenizer, args):
     """整合所有奖励函数计算总奖励"""
     def reasoning_model_reward(rewards):
         pattern = r"^<think>\n.*?\n</think>\n<answer>\n.*?\n</answer>$"
@@ -92,7 +90,12 @@ def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
     return rewards
 
 
-def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_tokenizer, start_step=0, wandb=None):
+def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_tokenizer, args, lm_config, optimizer, scheduler, model, tokenizer, start_step=0, wandb=None):
+    # [修复] 必须在函数内部定义 context，否则会报错 NameError
+    device_type = "cuda" if "cuda" in args.device else "cpu"
+    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch['prompt']  # list[str], length B
         prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
@@ -128,7 +131,8 @@ def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_token
             ref_per_token_logps = get_per_token_logps(ref_model, outputs, completion_ids.size(1))  # [B*num_gen, R]
 
         completions = tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
-        rewards = calculate_rewards(prompts, completions, reward_model, reward_tokenizer).to(args.device)  # [B*num_gen]
+        # [修复] calculate_rewards 传入 args
+        rewards = calculate_rewards(prompts, completions, reward_model, reward_tokenizer, args).to(args.device)  # [B*num_gen]
 
         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
@@ -161,10 +165,17 @@ def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_token
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
             current_lr = optimizer.param_groups[0]['lr']
+            
+            # [功能] 实时显存监控
+            if torch.cuda.is_available():
+                mem_usage = torch.cuda.max_memory_allocated() / (1024 ** 3)
+            else:
+                mem_usage = 0
 
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), '
                    f'Actor Loss: {policy_loss_val:.4f}, Aux Loss: {current_aux_loss:.4f}, Reward: {avg_reward_val:.4f}, '
-                   f'Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
+                   f'Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}, '
+                   f'GPU Usage: {mem_usage:.2f} GB')
 
             if wandb and is_main_process():
                 wandb.log({
@@ -173,7 +184,8 @@ def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_token
                     "reward": avg_reward_val,
                     "avg_response_len": avg_len_val,
                     "advantages_mean": advantages.mean().item(),
-                    "learning_rate": current_lr
+                    "learning_rate": current_lr,
+                    "GPU usage": mem_usage  # 正确记录
                 })
 
         if (step % args.save_interval == 0 or step == iters - 1) and is_main_process():
@@ -182,8 +194,11 @@ def grpo_train_epoch(epoch, loader, iters, ref_model, reward_model, reward_token
             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
             state_dict = model.module.state_dict() if isinstance(model, DistributedDataParallel) else model.state_dict()
             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+            
+            # [关键修复] 将 save_dir 修改为 args.save_dir，避免硬编码报错
             lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer, 
-                         epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scheduler=scheduler)
+                          epoch=epoch, step=step, wandb=wandb, save_dir=args.save_dir, scheduler=scheduler)
+            
             model.train()
             del state_dict
 
@@ -205,16 +220,17 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
-    parser.add_argument('--hidden_size', default=512, type=int, help="隐藏层维度")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
+    parser.add_argument('--hidden_size', default=768, type=int, help="隐藏层维度")
+    # [关键配置] 默认层数改为 16 (适配 768 模型)
+    parser.add_argument('--num_hidden_layers', default=16, type=int, help="隐藏层数量")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument('--max_seq_len', default=66, type=int, help="Prompt最大长度")
     parser.add_argument("--max_gen_len", type=int, default=1536, help="生成的最大长度")
-    parser.add_argument("--data_path", type=str, default="../dataset/rlaif-mini.jsonl", help="RLAIF数据路径")
+    parser.add_argument("--data_path", type=str, default="/data/cmd/minimind/internlm2-1_8b-reward/rlaif-mini.jsonl", help="RLAIF数据路径")
     parser.add_argument("--num_generations", type=int, default=8, help="每个prompt生成的样本数")
     parser.add_argument("--beta", type=float, default=0.02, help="KL惩罚系数")
-    parser.add_argument("--reasoning", type=int, default=1, choices=[0, 1], help='推理模型类型（0=普通模型，1=推理模型）')
-    parser.add_argument("--reward_model_path", type=str, default="../../internlm2-1_8b-reward", help="Reward模型路径")
+    parser.add_argument("--reasoning", type=int, default=0, choices=[0, 1], help='推理模型类型（0=普通模型，1=推理模型）')
+    parser.add_argument("--reward_model_path", type=str, default="/data/cmd/minimind/internlm2-1_8b-reward", help="Reward模型路径")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-GRPO", help="wandb项目名")
@@ -229,12 +245,11 @@ if __name__ == "__main__":
     os.makedirs(args.save_dir, exist_ok=True)
     lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers,
                                max_seq_len=args.max_seq_len + args.max_gen_len, use_moe=bool(args.use_moe))
-    ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
+    # [关键修复] 这里的路径也改为 args.save_dir，保持一致性
+    ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir=args.save_dir) if args.from_resume==1 else None
     
     # ========== 3. 设置混合精度 ==========
-    device_type = "cuda" if "cuda" in args.device else "cpu"
-    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+    # 注意：autocast_ctx 现在在 grpo_train_epoch 内部重新生成，这里仅保留逻辑
     
     # ========== 4. 配wandb ==========
     wandb = None
@@ -280,7 +295,7 @@ if __name__ == "__main__":
     if dist.is_initialized():
         model._ddp_params_and_buffers_to_ignore = {"freqs_cos", "freqs_sin"}
         model = DistributedDataParallel(model, device_ids=[local_rank])
-    
+
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
@@ -288,12 +303,13 @@ if __name__ == "__main__":
             batch_sampler = SkipBatchSampler(train_sampler or range(len(train_ds)), args.batch_size, start_step + 1)
             loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
-            grpo_train_epoch(epoch, loader, len(loader) + start_step + 1, ref_model, reward_model, reward_tokenizer, start_step, wandb)
+            # 传递参数：将全局变量和 args 传入函数
+            grpo_train_epoch(epoch, loader, len(loader) + start_step + 1, ref_model, reward_model, reward_tokenizer, args, lm_config, optimizer, scheduler, model, tokenizer, start_step, wandb)
         else:  # 默认从头开始
             loader = DataLoader(train_ds, batch_size=args.batch_size, pin_memory=True,
-                              drop_last=False, shuffle=(train_sampler is None),
-                              num_workers=args.num_workers, sampler=train_sampler)
-            grpo_train_epoch(epoch, loader, len(loader), ref_model, reward_model, reward_tokenizer, 0, wandb)
+                                drop_last=False, shuffle=(train_sampler is None),
+                                num_workers=args.num_workers, sampler=train_sampler)
+            grpo_train_epoch(epoch, loader, len(loader), ref_model, reward_model, reward_tokenizer, args, lm_config, optimizer, scheduler, model, tokenizer, 0, wandb)
     
     # ========== 9. 清理分布进程 ==========
     if dist.is_initialized(): dist.destroy_process_group()
